@@ -1,0 +1,517 @@
+import threading
+import time
+import math
+import ctypes
+import psutil
+import pyautogui
+import tkinter as tk
+from PIL import Image, ImageTk
+import pyttsx3
+import speech_recognition as sr
+import sounddevice as sd
+import numpy as np
+import io
+import wave
+import os
+
+ROBOT_IMAGE_PATH = r"C:\Users\EricP\OneDrive\Desktop\Command Console\jarvis_robot.jpg"
+
+# Color palette for system states
+COLOR_IDLE = "#00f0ff"        # Crisp cyan: listening / nominal
+COLOR_PROCESSING = "#ffaa00"  # Amber/gold: processing voice phrase
+COLOR_ACTIVE = "#00ff88"      # Emerald green: command executed / speaking
+COLOR_BG = "#050a12"
+COLOR_PANEL = "#0a1424"
+COLOR_BORDER = "#172b4d"
+COLOR_MUTED = "#7a8ba8"
+
+
+def draw_corner_brackets(canvas, x1, y1, x2, y2, size=14, color=COLOR_IDLE, width=2):
+    """Draws tactical L-shaped corner brackets around a rectangular region."""
+    # Top-left
+    canvas.create_line(x1, y1 + size, x1, y1, x1 + size, y1, fill=color, width=width)
+    # Top-right
+    canvas.create_line(x2 - size, y1, x2, y1, x2, y1 + size, fill=color, width=width)
+    # Bottom-left
+    canvas.create_line(x1, y2 - size, x1, y2, x1 + size, y2, fill=color, width=width)
+    # Bottom-right
+    canvas.create_line(x2 - size, y2, x2, y2, x2, y2 - size, fill=color, width=width)
+
+
+# --- WINDOW FOCUS HELPER ---
+def focus_gspro():
+    """Automatically brings the GSPro window to the foreground so hotkeys register."""
+    try:
+        user32 = ctypes.windll.user32
+        found_hwnd = [None]
+
+        def enum_windows_proc(hwnd, lParam):
+            if user32.IsWindowVisible(hwnd):
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length > 0:
+                    buff = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buff, length + 1)
+                    if "gspro" in buff.value.lower():
+                        found_hwnd[0] = hwnd
+                        return False
+            return True
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        user32.EnumWindows(WNDENUMPROC(enum_windows_proc), 0)
+
+        if found_hwnd[0]:
+            user32.SetForegroundWindow(found_hwnd[0])
+    except Exception as e:
+        print(f"Focus window error: {e}")
+
+
+COMMAND_MAP = {
+    "mulligan": ("Ctrl + M", lambda: (focus_gspro(), pyautogui.hotkey('ctrl', 'm')), "Mulligan taken"),
+    "flyover": ("O", lambda: (focus_gspro(), pyautogui.press('o')), "Flyover view"),
+    "aim right": ("Right Arrow", lambda: (focus_gspro(), pyautogui.press('right')), "Aiming right"),
+    "aim left": ("Left Arrow", lambda: (focus_gspro(), pyautogui.press('left')), "Aiming left"),
+    "putter": ("U", lambda: (focus_gspro(), pyautogui.press('u')), "Putter selected"),
+    "grid": ("G", lambda: (focus_gspro(), pyautogui.press('g')), "Grid toggled"),
+    "heatmap": ("Y", lambda: (focus_gspro(), pyautogui.press('y')), "Heatmap toggled"),
+}
+
+
+class JarvisHUD:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("J.A.R.V.I.S. // GSPro Command Center")
+        self.root.geometry("840x680")
+        self.root.configure(bg=COLOR_BG)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        self.status_text = "ONLINE // LISTENING FOR VOICE COMMANDS"
+        self.status_color = COLOR_IDLE
+        self.last_heard = "Say 'Jarvis [command]' anytime..."
+        self.active_cmd = None
+        self.running = True
+        self.is_speaking = False
+        self.is_processing = False
+        self.quiet_mode = False
+        self.command_flash_until = 0.0
+
+        self.cpu_val = 0.0
+        self.ram_val = 0.0
+        self.wave_amplitude = 6.0
+        self.robot_img = None
+
+        self.setup_ui()
+
+        threading.Thread(target=self.continuous_sounddevice_loop, daemon=True).start()
+        threading.Thread(target=self.telemetry_loop, daemon=True).start()
+
+        self.animate()
+
+    def on_close(self):
+        self.running = False
+        self.root.destroy()
+
+    def toggle_quiet_mode(self, force_state=None):
+        """Toggles or sets Quiet Mode (voice mute) while preserving visual feedback."""
+        if force_state is not None:
+            self.quiet_mode = bool(force_state)
+        else:
+            self.quiet_mode = not self.quiet_mode
+
+        self.update_quiet_badge()
+        self.wave_amplitude = max(self.wave_amplitude, 18.0)
+        self.command_flash_until = time.time() + 1.2
+
+        if self.quiet_mode:
+            self.status_text = "QUIET MODE ACTIVE // VISUAL FEEDBACK ONLY"
+        else:
+            self.status_text = "VOICE FEEDBACK ONLINE // LISTENING"
+            self.speak("Voice feedback enabled")
+
+    def update_quiet_badge(self):
+        if self.quiet_mode:
+            self.quiet_btn.config(
+                text="VOICE: MUTED (QUIET)",
+                fg=COLOR_PROCESSING,
+                bg="#241906",
+                highlightbackground=COLOR_PROCESSING
+            )
+        else:
+            self.quiet_btn.config(
+                text="VOICE: ON",
+                fg=COLOR_ACTIVE,
+                bg="#072219",
+                highlightbackground=COLOR_ACTIVE
+            )
+
+    def speak(self, text):
+        if self.quiet_mode or not text:
+            return
+
+        def _speak():
+            self.is_speaking = True
+            try:
+                engine = pyttsx3.init()
+                engine.setProperty('rate', 175)
+                engine.say(text)
+                engine.runAndWait()
+            except Exception as e:
+                print(f"TTS Error: {e}")
+            finally:
+                self.is_speaking = False
+
+        threading.Thread(target=_speak, daemon=True).start()
+
+    def load_robot_image(self):
+        if not os.path.exists(ROBOT_IMAGE_PATH):
+            print(f"Robot image not found at: {ROBOT_IMAGE_PATH}")
+            return None
+        try:
+            pil_img = Image.open(ROBOT_IMAGE_PATH).resize((136, 176), Image.Resampling.LANCZOS)
+            print(f"Loaded robot image successfully from: {ROBOT_IMAGE_PATH}")
+            return ImageTk.PhotoImage(pil_img, master=self.root)
+        except Exception as e:
+            print(f"Image load error: {e}")
+            return None
+
+    def setup_ui(self):
+        # Top Header & Quiet Mode Badge
+        header_frame = tk.Frame(self.root, bg=COLOR_BG)
+        header_frame.pack(fill="x", padx=20, pady=(10, 2))
+
+        top_row = tk.Frame(header_frame, bg=COLOR_BG)
+        top_row.pack(fill="x")
+
+        title = tk.Label(
+            top_row, text="J.A.R.V.I.S. // GOLF COMMAND CENTER",
+            font=("Consolas", 18, "bold"), fg=COLOR_IDLE, bg=COLOR_BG
+        )
+        title.pack(side="left")
+
+        self.quiet_btn = tk.Label(
+            top_row, text="VOICE: ON",
+            font=("Consolas", 9, "bold"), fg=COLOR_ACTIVE, bg="#072219",
+            highlightbackground=COLOR_ACTIVE, highlightthickness=1,
+            padx=10, pady=4, cursor="hand2"
+        )
+        self.quiet_btn.pack(side="right")
+        self.quiet_btn.bind("<Button-1>", lambda e: self.toggle_quiet_mode())
+
+        self.status_label = tk.Label(
+            header_frame, text=self.status_text,
+            font=("Consolas", 10, "bold"), fg=COLOR_IDLE, bg="#0d1726",
+            padx=15, pady=4
+        )
+        self.status_label.pack(pady=(6, 2))
+
+        # Hologram + Dials + Voice Waves Canvas
+        self.center_canvas = tk.Canvas(
+            self.root, width=800, height=270, bg=COLOR_BG, highlightthickness=0
+        )
+        self.center_canvas.pack(pady=4)
+
+        self.robot_img = self.load_robot_image()
+
+        self.heard_label = tk.Label(
+            self.root, text=self.last_heard,
+            font=("Consolas", 11, "italic"), fg=COLOR_MUTED, bg=COLOR_BG
+        )
+        self.heard_label.pack(pady=(0, 6))
+
+        # Command Cards Grid with Corner Bracket Framing
+        grid_outer = tk.Frame(self.root, bg=COLOR_BG)
+        grid_outer.pack(padx=20, pady=4, fill="both", expand=True)
+
+        self.bracket_canvas = tk.Canvas(
+            grid_outer, height=18, bg=COLOR_BG, highlightthickness=0
+        )
+        self.bracket_canvas.pack(fill="x")
+
+        grid_frame = tk.Frame(grid_outer, bg=COLOR_BG)
+        grid_frame.pack(fill="both", expand=True)
+
+        self.cmd_cards = {}
+        commands = list(COMMAND_MAP.keys())
+        for idx, cmd in enumerate(commands):
+            row = idx // 4
+            col = idx % 4
+            hotkey_str = COMMAND_MAP[cmd][0]
+
+            card = tk.Frame(
+                grid_frame, bg=COLOR_PANEL, highlightbackground=COLOR_BORDER,
+                highlightthickness=1, padx=12, pady=10, cursor="hand2"
+            )
+            card.grid(row=row, column=col, padx=6, pady=6, sticky="nsew")
+            grid_frame.columnconfigure(col, weight=1)
+
+            lbl_title = tk.Label(
+                card, text=cmd.upper(), font=("Consolas", 10, "bold"),
+                fg="#e2e8f0", bg=COLOR_PANEL
+            )
+            lbl_title.pack()
+
+            lbl_key = tk.Label(
+                card, text=f"[{hotkey_str}]", font=("Consolas", 8),
+                fg=COLOR_IDLE, bg=COLOR_PANEL
+            )
+            lbl_key.pack()
+
+            for widget in (card, lbl_title, lbl_key):
+                widget.bind("<Button-1>", lambda e, c=cmd: self.trigger_command(c))
+
+            self.cmd_cards[cmd] = (card, lbl_title, lbl_key)
+
+        # Bottom Equalizer + Telemetry Strip
+        bottom_frame = tk.Frame(self.root, bg="#0d1726", highlightbackground=COLOR_BORDER, highlightthickness=1)
+        bottom_frame.pack(side="bottom", fill="x", pady=(6, 12), padx=20)
+
+        self.eq_canvas = tk.Canvas(
+            bottom_frame, width=300, height=28, bg="#0d1726", highlightthickness=0
+        )
+        self.eq_canvas.pack(side="right", padx=(6, 12), pady=4)
+
+        self.telemetry_strip = tk.Label(
+            bottom_frame, text="SYSTEM TELEMETRY // CPU: 0% | RAM: 0% | GPU: RTX ACTIVE | GSPRO: LINKED",
+            font=("Consolas", 9), fg=COLOR_IDLE, bg="#0d1726", padx=12, pady=6, anchor="w"
+        )
+        self.telemetry_strip.pack(side="left", fill="x", expand=True)
+
+    def get_system_state_color(self, now):
+        if self.is_speaking or now < self.command_flash_until:
+            return COLOR_ACTIVE
+        if self.is_processing:
+            return COLOR_PROCESSING
+        return COLOR_IDLE
+
+    def telemetry_loop(self):
+        while self.running:
+            try:
+                self.cpu_val = psutil.cpu_percent(interval=None)
+                ram = psutil.virtual_memory()
+                self.ram_val = ram.percent
+
+                mode_tag = "QUIET" if self.quiet_mode else "VOICE"
+                telemetry_str = (
+                    f"SYS // CPU: {self.cpu_val:.0f}% | RAM: {self.ram_val:.0f}% | "
+                    f"RTX 4070: OK | AUDIO: {mode_tag} | GSPRO: LINKED"
+                )
+                self.telemetry_strip.config(text=telemetry_str)
+            except Exception:
+                pass
+            time.sleep(1.5)
+
+    def draw_dial(self, x, y, radius, value, label, unit, color):
+        self.center_canvas.create_oval(x - radius, y - radius, x + radius, y + radius, outline="#12233c", width=4)
+        extent = -(max(0.0, min(100.0, value)) / 100.0) * 359
+        self.center_canvas.create_arc(
+            x - radius, y - radius, x + radius, y + radius,
+            start=90, extent=extent, outline=color, width=5, style="arc"
+        )
+        self.center_canvas.create_text(x, y - 5, text=f"{int(value)}{unit}", fill="#ffffff", font=("Consolas", 12, "bold"))
+        self.center_canvas.create_text(x, y + 15, text=label, fill=COLOR_MUTED, font=("Consolas", 7, "bold"))
+
+    def draw_equalizer(self, now, state_color):
+        self.eq_canvas.delete("all")
+        num_bars = 26
+        w = 300
+        h = 28
+        bar_w = 7
+        gap = (w - num_bars * bar_w) / max(1, num_bars - 1)
+
+        if self.is_speaking:
+            energy = 0.85
+        elif self.is_processing or now < self.command_flash_until:
+            energy = 0.55
+        else:
+            energy = 0.18
+
+        for i in range(num_bars):
+            phase = now * (13.0 if self.is_speaking else 6.0) + i * 0.45
+            norm = abs(math.sin(phase)) * (0.4 + 0.6 * math.sin(i * 0.35 + now * 2.1))
+            bar_h = max(3, int(norm * (h - 4) * energy))
+            x0 = int(i * (bar_w + gap))
+            y0 = h - bar_h
+            x1 = x0 + bar_w
+            y1 = h - 2
+
+            color = state_color if bar_h > (h * 0.5) else COLOR_IDLE
+            self.eq_canvas.create_rectangle(x0, y0, x1, y1, fill=color, outline="")
+
+    def animate(self):
+        if not self.running:
+            return
+
+        now = time.time()
+        state_color = self.get_system_state_color(now)
+        self.status_color = state_color
+
+        if self.is_processing and not self.is_speaking and now >= self.command_flash_until:
+            self.status_label.config(text="PROCESSING VOICE INPUT...", fg=COLOR_PROCESSING)
+        else:
+            self.status_label.config(text=self.status_text, fg=state_color)
+
+        self.heard_label.config(
+            text=self.last_heard,
+            fg=COLOR_PROCESSING if self.is_processing else (COLOR_ACTIVE if now < self.command_flash_until else COLOR_MUTED)
+        )
+        self.telemetry_strip.config(fg=state_color)
+
+        for cmd, (card, lbl_t, lbl_k) in self.cmd_cards.items():
+            if cmd == self.active_cmd:
+                card.config(bg="#064e3b", highlightbackground=COLOR_ACTIVE)
+                lbl_t.config(bg="#064e3b", fg="#ffffff")
+                lbl_k.config(bg="#064e3b", fg=COLOR_ACTIVE)
+            else:
+                card.config(bg=COLOR_PANEL, highlightbackground=COLOR_BORDER)
+                lbl_t.config(bg=COLOR_PANEL, fg="#e2e8f0")
+                lbl_k.config(bg=COLOR_PANEL, fg=COLOR_IDLE)
+
+        # Top tactical corner brackets above command grid
+        bw = self.bracket_canvas.winfo_width()
+        if bw > 20:
+            self.bracket_canvas.delete("all")
+            draw_corner_brackets(self.bracket_canvas, 2, 2, bw - 2, 16, size=18, color=state_color, width=2)
+
+        # Center Hologram Canvas
+        self.center_canvas.delete("all")
+        cx, cy = 400, 130
+        t = now * (14.0 if self.is_speaking else 7.0)
+
+        # Frame around upper stage
+        draw_corner_brackets(self.center_canvas, 12, 8, 788, 260, size=18, color=state_color, width=2)
+
+        # 1. Circular Telemetry Dials
+        self.draw_dial(85, 130, 45, self.cpu_val, "CPU LOAD", "%", COLOR_IDLE)
+        self.draw_dial(185, 130, 45, 59, "GPU TEMP", "°C", COLOR_ACTIVE)
+        self.draw_dial(615, 130, 45, self.ram_val, "RAM USAGE", "%", COLOR_IDLE)
+        self.draw_dial(715, 130, 45, 100, "SYSTEM", " OK", COLOR_ACTIVE)
+
+        # 2. Holographic pedestal under robot
+        self.center_canvas.create_oval(cx - 58, cy + 92, cx + 58, cy + 112, outline=state_color, width=2)
+        self.center_canvas.create_oval(cx - 44, cy + 97, cx + 44, cy + 107, outline=COLOR_ACTIVE, width=1)
+
+        # 3. Gentle hologram hover/bob on robot image + sweeping scanline
+        bob_offset = math.sin(now * 2.5) * 4.0
+        robot_y = cy + bob_offset
+
+        if self.robot_img:
+            self.center_canvas.create_image(cx, robot_y, image=self.robot_img)
+            self.center_canvas.create_rectangle(
+                cx - 68, robot_y - 88, cx + 68, robot_y + 88,
+                outline=state_color, width=2 if (self.is_speaking or now < self.command_flash_until) else 1
+            )
+        else:
+            self.center_canvas.create_line(cx, robot_y - 60, cx, robot_y + 50, fill=state_color, width=2)
+            self.center_canvas.create_oval(cx - 15, robot_y - 75, cx + 15, robot_y - 45, outline=state_color, width=2)
+            self.center_canvas.create_rectangle(cx - 25, robot_y - 40, cx + 25, robot_y + 30, outline=state_color, width=2)
+            self.center_canvas.create_oval(cx - 8, robot_y - 20, cx + 8, robot_y - 4, outline=COLOR_ACTIVE, width=2)
+
+        # Slow-moving horizontal scanline across robot hologram
+        scan_progress = (now * 0.45) % 1.0
+        scan_y = (robot_y - 84) + scan_progress * 168
+        self.center_canvas.create_line(cx - 66, scan_y, cx + 66, scan_y, fill=state_color, width=2)
+        self.center_canvas.create_line(cx - 66, scan_y - 3, cx + 66, scan_y - 3, fill="#10384d", width=1)
+
+        # Rotating targeting arcs around robot
+        rot_start = (now * 45) % 360
+        self.center_canvas.create_arc(cx - 78, robot_y - 96, cx + 78, robot_y + 96, start=rot_start, extent=70, outline=state_color, style="arc", width=2)
+        self.center_canvas.create_arc(cx - 78, robot_y - 96, cx + 78, robot_y + 96, start=(rot_start + 180) % 360, extent=70, outline=state_color, style="arc", width=2)
+
+        # 4. Speech-reactive sine waves on left & right
+        if self.is_speaking:
+            target_amp = 18.0 + abs(math.sin(now * 11.0)) * 16.0
+            self.wave_amplitude += (target_amp - self.wave_amplitude) * 0.35
+        elif self.wave_amplitude > 6.0:
+            self.wave_amplitude = max(6.0, self.wave_amplitude - 0.8)
+
+        amp = self.wave_amplitude
+        pts_left = []
+        for x in range(240, 320, 3):
+            env = math.sin(((x - 240) / 80) * math.pi)
+            y = cy + math.sin(x * 0.13 + t) * amp * env
+            pts_left.extend([x, y])
+        if len(pts_left) >= 4:
+            self.center_canvas.create_line(pts_left, fill=state_color, width=2.5 if self.is_speaking else 2, smooth=True)
+
+        pts_right = []
+        for x in range(480, 560, 3):
+            env = math.sin(((560 - x) / 80) * math.pi)
+            y = cy + math.sin(x * 0.13 - t) * amp * env
+            pts_right.extend([x, y])
+        if len(pts_right) >= 4:
+            self.center_canvas.create_line(pts_right, fill=state_color, width=2.5 if self.is_speaking else 2, smooth=True)
+
+        # 5. Bottom Equalizer Bars
+        self.draw_equalizer(now, state_color)
+
+        if self.running:
+            self.root.after(25, self.animate)
+
+    def continuous_sounddevice_loop(self):
+        fs = 16000
+        duration = 3.0
+        while self.running:
+            try:
+                audio_array = sd.rec(int(duration * fs), samplerate=fs, channels=1, dtype='int16')
+                sd.wait()
+                if not self.running:
+                    break
+
+                self.is_processing = True
+
+                wav_io = io.BytesIO()
+                with wave.open(wav_io, 'wb') as wf:
+                    wf.setnchannels(1)
+                    wf.setsampwidth(2)
+                    wf.setframerate(fs)
+                    wf.writeframes(audio_array.tobytes())
+                wav_io.seek(0)
+
+                r = sr.Recognizer()
+                with sr.AudioFile(wav_io) as source:
+                    audio_data = r.record(source)
+
+                text = r.recognize_google(audio_data).lower()
+                self.last_heard = f'Heard: "{text}"'
+
+                if "jarvis" in text:
+                    if "unmute" in text or "voice on" in text:
+                        self.root.after(0, lambda: self.toggle_quiet_mode(False))
+                    elif "quiet mode" in text or "voice mute" in text or "mute voice" in text:
+                        self.root.after(0, lambda: self.toggle_quiet_mode(True))
+                    else:
+                        for cmd in COMMAND_MAP:
+                            if cmd in text:
+                                self.root.after(0, lambda c=cmd: self.trigger_command(c))
+                                break
+            except Exception:
+                time.sleep(0.05)
+            finally:
+                self.is_processing = False
+
+    def trigger_command(self, cmd):
+        hotkey_str, action, voice_reply = COMMAND_MAP[cmd]
+        action()
+
+        self.status_text = f"EXECUTED: {cmd.upper()} ({hotkey_str})"
+        self.status_color = COLOR_ACTIVE
+        self.active_cmd = cmd
+        self.command_flash_until = time.time() + 2.0
+        self.wave_amplitude = 26.0
+
+        self.speak(voice_reply)
+        self.root.after(2000, self.reset_status)
+
+    def reset_status(self):
+        if self.quiet_mode:
+            self.status_text = "QUIET MODE ACTIVE // VISUAL FEEDBACK ONLY"
+        else:
+            self.status_text = "ONLINE // LISTENING FOR VOICE COMMANDS"
+        self.status_color = COLOR_IDLE
+        self.active_cmd = None
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = JarvisHUD(root)
+    root.mainloop()
+
